@@ -321,10 +321,10 @@ type, public :: MOM_control_struct ; private
                                      !! after any calls to thickness_diffuse.
   logical :: thickness_diffuse       !< If true, diffuse interface height w/ a diffusivity KHTH.
   logical :: thickness_diffuse_first !< If true, diffuse thickness before dynamics.
-  logical :: interface_filter_dt_bug !< If true, uses the wrong time interval in
-                                     !! calls to interface_filter and thickness_diffuse.
   logical :: mixedlayer_restrat      !< If true, use submesoscale mixed layer restratifying scheme.
   logical :: useMEKE                 !< If true, call the MEKE parameterization.
+  logical :: meke_advection_dt_bug   !< If true, incorrectly uses transport accumulated across thermodynamic
+                                     !! timesteps to advect MEKE.
   logical :: use_stochastic_EOS      !< If true, use the stochastic EOS parameterizations.
   logical :: useWaves                !< If true, update Stokes drift
   logical :: StokesMOST              !< If true, use Stokes Similarity package. Needed to decide if Lam2 should
@@ -948,15 +948,9 @@ subroutine step_MOM(forces_in, fluxes_in, sfc_state, Time_start, time_int_in, CS
         enddo ; enddo ; enddo
       endif
 
-      if (CS%interface_filter_dt_bug) then
-        dt_tradv_here = dt_therm
-        if (do_thermo .and. do_dyn .and. .not.thermo_does_span_coupling) &
-          dt_tradv_here = dt*min(ntstep, n_max-n+1)
-      else
-        dt_tradv_here = dt_tr_adv
-        if (do_thermo .and. do_dyn .and. .not.tradv_does_span_coupling) &
-          dt_tradv_here = dt*min(ntstep, n_max-n+1)
-      endif
+      dt_tradv_here = dt_tr_adv
+      if (do_thermo .and. do_dyn .and. .not.tradv_does_span_coupling) &
+        dt_tradv_here = dt*min(ntstep, n_max-n+1)
 
       ! Indicate whether the bottom boundary layer properties need to be
       ! recalculated, and if so for how long an interval they are valid.
@@ -1430,13 +1424,8 @@ subroutine step_MOM_dynamics(forces, p_surf_begin, p_surf_end, dt, dt_tr_adv, &
       if (allocated(CS%tv%SpV_avg)) call pass_var(CS%tv%SpV_avg, G%Domain, clock=id_clock_pass)
       CS%tv%valid_SpV_halo = min(G%Domain%nihalo, G%Domain%njhalo)
       call cpu_clock_begin(id_clock_int_filter)
-      if (CS%interface_filter_dt_bug) then
-        call interface_filter(h, CS%uhtr, CS%vhtr, CS%tv, dt_tr_adv, G, GV, US, &
-                              CS%CDp, CS%interface_filter_CSp)
-      else
-        call interface_filter(h, CS%uhtr, CS%vhtr, CS%tv, dt, G, GV, US, &
-                              CS%CDp, CS%interface_filter_CSp)
-      endif
+      call interface_filter(h, CS%uhtr, CS%vhtr, CS%tv, dt, G, GV, US, &
+                            CS%CDp, CS%interface_filter_CSp)
       call cpu_clock_end(id_clock_int_filter)
       call pass_var(h, G%Domain, clock=id_clock_pass, halo=CS%dyn_h_stencil)
       if (showCallTree) call callTree_waypoint("finished interface_filter (step_MOM)")
@@ -1476,9 +1465,15 @@ subroutine step_MOM_dynamics(forces, p_surf_begin, p_surf_end, dt, dt_tr_adv, &
   call diag_update_remap_grids(CS%diag)
 
   if (CS%useMEKE .and. CS%MEKE_in_dynamics) then
-    call step_forward_MEKE(CS%MEKE, h, CS%VarMix%SN_u, CS%VarMix%SN_v, &
-                           CS%visc, dt, G, GV, US, CS%MEKE_CSp, CS%uhtr, CS%vhtr, &
-                           CS%u, CS%v, CS%tv, Time_local)
+    if (CS%meke_advection_dt_bug) then
+      call step_forward_MEKE(CS%MEKE, h, CS%VarMix%SN_u, CS%VarMix%SN_v, &
+                             CS%visc, dt, G, GV, US, CS%MEKE_CSp, CS%uhtr, CS%vhtr, &
+                             CS%u, CS%v, CS%tv, Time_local, CS%MEKE_in_dynamics)
+    else
+      call step_forward_MEKE(CS%MEKE, h, CS%VarMix%SN_u, CS%VarMix%SN_v, &
+                             CS%visc, dt, G, GV, US, CS%MEKE_CSp, CS%uh, CS%vh, &
+                             CS%u, CS%v, CS%tv, Time_local, CS%MEKE_in_dynamics)
+    endif
   endif
   call disable_averaging(CS%diag)
 
@@ -1636,6 +1631,12 @@ subroutine step_MOM_tracer_dyn(CS, G, GV, US, h, Time_local)
   call disable_averaging(CS%diag)
   call cpu_clock_end(id_clock_diagnostics) ; call cpu_clock_end(id_clock_other)
 
+  if (CS%useMEKE .and. (.not. CS%MEKE_in_dynamics) .and. (.not. CS%meke_advection_dt_bug)) then
+    call step_forward_MEKE(CS%MEKE, h, CS%VarMix%SN_u, CS%VarMix%SN_v, &
+                          CS%visc, CS%t_dyn_rel_adv, G, GV, US, CS%MEKE_CSp, CS%uhtr, CS%vhtr, &
+                          CS%u, CS%v, CS%tv, Time_local, CS%MEKE_in_dynamics)
+  endif
+
   ! Reset the accumulated transports to 0 and record that the dynamics
   ! and advective times now agree.
   call cpu_clock_begin(id_clock_thermo) ; call cpu_clock_begin(id_clock_tracer)
@@ -1649,10 +1650,10 @@ subroutine step_MOM_tracer_dyn(CS, G, GV, US, h, Time_local)
   CS%t_dyn_rel_adv = 0.0
   call cpu_clock_end(id_clock_tracer) ; call cpu_clock_end(id_clock_thermo)
 
-  if (CS%useMEKE .and. (.not. CS%MEKE_in_dynamics)) then
+  if (CS%useMEKE .and. (.not. CS%MEKE_in_dynamics) .and. CS%meke_advection_dt_bug) then
     call step_forward_MEKE(CS%MEKE, h, CS%VarMix%SN_u, CS%VarMix%SN_v, &
-                           CS%visc, CS%t_dyn_rel_adv, G, GV, US, CS%MEKE_CSp, CS%uhtr, CS%vhtr, &
-                           CS%u, CS%v, CS%tv, Time_local)
+                          CS%visc, CS%t_dyn_rel_adv, G, GV, US, CS%MEKE_CSp, CS%uhtr, CS%vhtr, &
+                          CS%u, CS%v, CS%tv, Time_local, CS%MEKE_in_dynamics)
   endif
 
   if (associated(CS%tv%T)) then
@@ -2683,16 +2684,6 @@ subroutine initialize_MOM(Time, Time_init, param_file, dirs, CS, &
                  "If true, do thickness diffusion or interface height smoothing before dynamics.  "//&
                  "This is only used if THICKNESSDIFFUSE or APPLY_INTERFACE_FILTER is true.", &
                  default=.false., do_not_log=.not.(CS%thickness_diffuse.or.CS%interface_filter))
-  CS%interface_filter_dt_bug = .false.
-  if ((.not.CS%thickness_diffuse_first .and. CS%interface_filter) .or. &
-      (CS%thickness_diffuse_first .and. (CS%thickness_diffuse .or. CS%interface_filter) &
-          .and. (CS%dt_tr_adv /= CS%dt_therm))) then
-    call get_param(param_file, "MOM", "INTERFACE_FILTER_DT_BUG", CS%interface_filter_dt_bug, &
-                   "If true, uses the wrong time interval in calls to interface_filter "//&
-                   "and thickness_diffuse.  Has no effect when THICKNESSDIFFUSE_FIRST is "//&
-                   "true and DT_TRACER_ADVECT = DT_THERMO or when THICKNESSDIFFUSE_FIRST "//&
-                   "is false and APPLY_INTERFACE_FILTER is false. ", default=.false.)
-  endif
 
   if (bulkmixedlayer) then
     CS%Hmix = -1.0 ; CS%Hmix_UV = -1.0
@@ -3320,7 +3311,7 @@ subroutine initialize_MOM(Time, Time_init, param_file, dirs, CS, &
         call get_param(param_file, "MOM", "OBC_RESERVOIR_INIT_BUG", OBC_reservoir_init_bug, &
                    "If true, set the OBC tracer reservoirs at the startup of a new run from the "//&
                    "interior tracer concentrations regardless of properties that may be explicitly "//&
-                   "specified for the reservoir concentrations.", default=enable_bugs, do_not_log=.true.)
+                   "specified for the reservoir concentrations.", default=.false., do_not_log=.true.)
         if (OBC_reservoir_init_bug .and. (allocated(CS%OBC%tres_x) .or. allocated(CS%OBC%tres_y))) &
           call MOM_error(FATAL, "OBC_RESERVOIR_INIT_BUG can not be set to true with grid rotation.")
       endif
@@ -3397,11 +3388,11 @@ subroutine initialize_MOM(Time, Time_init, param_file, dirs, CS, &
       call MOM_initialize_state(CS%u, CS%v, CS%h, CS%tv, Time, G, GV, US, &
           param_file, dirs, restart_CSp, CS%ALE_CSp, CS%tracer_Reg, &
           CS%sponge_CSp, CS%ALE_sponge_CSp, CS%oda_incupd_CSp, CS%OBC, Time_in, &
-          frac_shelf_h=CS%frac_shelf_h, mass_shelf=CS%mass_shelf, OBC_for_bug=CS%OBC)
+          frac_shelf_h=CS%frac_shelf_h, mass_shelf=CS%mass_shelf)
     else
       call MOM_initialize_state(CS%u, CS%v, CS%h, CS%tv, Time, G, GV, US, &
           param_file, dirs, restart_CSp, CS%ALE_CSp, CS%tracer_Reg, &
-          CS%sponge_CSp, CS%ALE_sponge_CSp, CS%oda_incupd_CSp, CS%OBC, Time_in, OBC_for_bug=CS%OBC)
+          CS%sponge_CSp, CS%ALE_sponge_CSp, CS%oda_incupd_CSp, CS%OBC, Time_in)
     endif
 
     ! Reset the first direction if it was found in a restart file.
@@ -3624,7 +3615,7 @@ subroutine initialize_MOM(Time, Time_init, param_file, dirs, CS, &
 
   if (CS%use_dbclient) call database_comms_init(param_file, CS%dbcomms_CS)
   CS%useMEKE = MEKE_init(Time, G, GV, US, param_file, diag, CS%dbcomms_CS, CS%MEKE_CSp, CS%MEKE, &
-                         restart_CSp, CS%MEKE_in_dynamics)
+                         restart_CSp, CS%MEKE_in_dynamics, CS%meke_advection_dt_bug)
 
   call VarMix_init(Time, G, GV, US, param_file, diag, CS%VarMix)
   call set_visc_init(Time, G, GV, US, param_file, diag, CS%visc, CS%set_visc_CSp, restart_CSp, CS%OBC)
