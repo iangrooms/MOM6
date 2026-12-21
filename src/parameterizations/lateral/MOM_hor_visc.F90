@@ -2266,7 +2266,7 @@ subroutine hor_visc_Leith_grad(G, GV, US, CS, VarMix, nkk, ksb, kke, is, ie, &
       enddo ; enddo ; enddo
       do kk=1,kke ; do j=js_Kh,je_Kh ; do I=is_Kh-1,ie_Kh
         vort_xy_dy_smooth(I,j,kk) = vort_xy_dy_smooth(I,j,kk) + 0.5 * (G%dF_dy(i,j) + G%dF_dy(i+1,j))
-      enddo ; enddo
+      enddo ; enddo ; enddo
     endif ! CS%use_beta_in_Leithy
   endif
 
